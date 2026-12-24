@@ -1,11 +1,13 @@
 pipeline {
     agent any
     options { disableConcurrentBuilds() }
-    parameters { choice(name: 'FAILURE_RATE', choices: ['0', '0.5'], description: 'Demo: 0 = good release, 0.5 = bad release') }
+    parameters { choice(name: 'FAILURE_RATE', choices: ['0', '0.5'], description: 'Demo: 0 = good release, 0.5 = bad release')
+        choice(name: 'DELAY_MS', choices: ['0', '800'], description: 'Demo: 800 = slow release') }
     triggers { pollSCM('H/2 * * * *') }
     environment {
         IMAGE = "safeship-api:${env.BUILD_NUMBER}"
         FAILURE = "${params.FAILURE_RATE ?: '0'}"
+        DELAY = "${params.DELAY_MS ?: '0'}"
     }
     stages {
         stage('Test') {
@@ -27,7 +29,7 @@ pipeline {
                 sh '''
                     kind load docker-image $IMAGE --name safeship
                     kubectl set image deployment/safeship-canary api=$IMAGE
-                    kubectl set env deployment/safeship-canary APP_VERSION=build-$BUILD_NUMBER FAILURE_RATE=$FAILURE
+                    kubectl set env deployment/safeship-canary APP_VERSION=build-$BUILD_NUMBER FAILURE_RATE=$FAILURE DELAY_MS=$DELAY
                     kubectl scale deployment/safeship-canary --replicas=1
                     kubectl rollout status deployment/safeship-canary --timeout=120s
                 '''
@@ -37,12 +39,13 @@ pipeline {
             steps {
                 sh '''
                     set +x
+                    : > dropped.txt
                     while true; do
-                        curl -s -o /dev/null -X POST localhost:30080/pay -H "Content-Type: application/json" -d '{"upi_id":"test@upi","amount":100}' || true
+                        curl -s -o /dev/null -X POST localhost:30080/pay -H "Content-Type: application/json" -d '{"upi_id":"test@upi","amount":100}' || echo x >> dropped.txt
                         sleep 0.1
                     done &
                     TRAFFIC=$!
-                    trap "kill $TRAFFIC || true" EXIT
+                    trap 'kill $TRAFFIC || true; echo "Dropped requests: $(wc -l < dropped.txt)"' EXIT
                     python3 -u brain/release_brain.py
                 '''
             }

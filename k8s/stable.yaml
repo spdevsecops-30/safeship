@@ -19,6 +19,7 @@ spec:
             - {name: FAILURE_RATE, value: "0"}
           readinessProbe:
             httpGet: {path: /health, port: 5000}
+          lifecycle: {preStop: {exec: {command: ["sleep", "5"]}}}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 128Mi}
