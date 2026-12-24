@@ -38,11 +38,11 @@ pipeline {
                 sh '''
                     set +x
                     while true; do
-                        curl -s -o /dev/null -X POST localhost:30080/pay -H "Content-Type: application/json" -d '{"upi_id":"test@upi","amount":100}'
+                        curl -s -o /dev/null -X POST localhost:30080/pay -H "Content-Type: application/json" -d '{"upi_id":"test@upi","amount":100}' || true
                         sleep 0.1
                     done &
                     TRAFFIC=$!
-                    trap "kill $TRAFFIC" EXIT
+                    trap "kill $TRAFFIC || true" EXIT
                     python3 -u brain/release_brain.py
                 '''
             }
