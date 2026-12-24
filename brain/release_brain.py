@@ -1,8 +1,10 @@
-import json, subprocess, time, urllib.parse, urllib.request
+import json, subprocess, time, urllib.parse
 from datetime import datetime
 from pathlib import Path
 
+PROM = "/api/v1/namespaces/default/services/prometheus:9090/proxy/api/v1/query?"
 MAX_ERROR, MAX_P95, MIN_REQUESTS = 0.05, 0.5, 20
+STAGES = {1: 20, 4: 50}  # canary pods: traffic %
 
 def judge(requests, errors, p95):
     if requests < MIN_REQUESTS:
@@ -15,51 +17,73 @@ def decide(results):
     if results[-4:] == ["GOOD"] * 4:
         return "PROMOTE"
 
+def kubectl(*args, stdin=None):
+    return subprocess.run(["kubectl", *args], input=stdin, check=True, capture_output=True, text=True).stdout
+
 def query(q):
-    path = "/api/v1/namespaces/default/services/prometheus:9090/proxy/api/v1/query?"
-    result = json.loads(kubectl("get", "--raw", path + urllib.parse.urlencode({"query": q})))["data"]["result"]
+    data = json.loads(kubectl("get", "--raw", PROM + urllib.parse.urlencode({"query": q})))
+    result = data["data"]["result"]
     return float(result[0]["value"][1]) if result else 0.0
 
-def kubectl(*args):
-    return subprocess.run(["kubectl", *args], check=True, capture_output=True, text=True).stdout
-
-def promote():
+def canary():
     spec = json.loads(kubectl("get", "deployment", "safeship-canary", "-o", "json"))
     c = spec["spec"]["template"]["spec"]["containers"][0]
-    kubectl("set", "env", "deployment/safeship-stable", *[f"{e['name']}={e['value']}" for e in c["env"]])
-    kubectl("set", "image", "deployment/safeship-stable", f"api={c['image']}")
-    kubectl("rollout", "status", "deployment/safeship-stable")
+    return c, {e["name"]: e.get("value", "") for e in c["env"]}
 
-def main():
-    results, rows, decision = [], [], None
-    print("Warming up 60s...")
+def apply_configmap(name, label, data):
+    kubectl("apply", "-f", "-", stdin=json.dumps({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": name, "labels": {"safeship": label}}, "data": data}))
+
+def publish(status, version, share, checks):
+    apply_configmap("safeship-live", "live",
+                    {"status": status, "version": version, "share": str(share), "checks": json.dumps(checks)})
+
+def run_stage(replicas, share, version, checks):
+    kubectl("scale", "deployment/safeship-canary", f"--replicas={replicas}")
+    kubectl("rollout", "status", "deployment/safeship-canary", "--timeout=120s")
+    publish("Warming up", version, share, checks)
     time.sleep(60)
-    for n in range(1, 13):
+    results = []
+    for _ in range(12):
         try:
             total = query('sum(increase(payment_requests_total{track="canary"}[1m]))')
             errors = query('sum(increase(payment_requests_total{track="canary",status=~"5.."}[1m]))')
             p95 = query('histogram_quantile(0.95, sum by (le) (rate(payment_latency_seconds_bucket{track="canary"}[1m])))')
-            verdict = judge(total, errors, p95)
-            row = f"| {n} | {total:.0f} | {errors:.0f} | {p95:.3f} | {verdict} |"
-        except (OSError, subprocess.CalledProcessError) as exc:
-            verdict, row = "WAIT", f"| {n} | - | - | - | Prometheus error: {exc} |"
-        results.append(verdict)
-        rows.append(row)
-        print(row)
-        decision = decide(results)
-        if decision:
-            break
+            results.append(judge(total, errors, p95))
+        except subprocess.CalledProcessError:
+            total, errors, p95 = 0, 0, 0
+            results.append("WAIT")
+        checks.append({"share": share, "requests": round(total), "errors": round(errors),
+                       "p95": round(p95, 3) if p95 == p95 else 0, "verdict": results[-1]})
+        print(checks[-1], flush=True)
+        publish("Testing", version, share, checks)
+        if decide(results):
+            return decide(results)
         time.sleep(15)
+    return "ROLLBACK"  # fail safe
 
-    decision = decision or "ROLLBACK"  # fail safe
+def promote():
+    c, env = canary()
+    kubectl("set", "env", "deployment/safeship-stable", *[f"{k}={v}" for k, v in env.items()])
+    kubectl("set", "image", "deployment/safeship-stable", f"api={c['image']}")
+    kubectl("rollout", "status", "deployment/safeship-stable")
+
+def main():
+    version, checks = canary()[1]["APP_VERSION"], []
+    for replicas, share in STAGES.items():
+        decision = run_stage(replicas, share, version, checks)
+        if decision == "ROLLBACK":
+            break
     if decision == "PROMOTE":
         promote()
     kubectl("scale", "deployment/safeship-canary", "--replicas=0")
+    publish("Promoted" if decision == "PROMOTE" else "Rolled back", version, share, checks)
+    apply_configmap(f"release-{datetime.now():%Y%m%d-%H%M%S}", "release", {"decision": decision, "version": version})
 
     folder = Path(__file__).parent / "reports"
     folder.mkdir(exist_ok=True)
     report = folder / f"release-{datetime.now():%Y%m%d-%H%M%S}.md"
-    report.write_text(f"# Release decision: {decision}\n\n| Check | Requests | Errors | p95 (s) | Verdict |\n|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
+    report.write_text(f"# {version}: {decision}\n\n" + "\n".join(f"- {c}" for c in checks) + "\n")
     print(f"{decision}. Report: {report}")
     if decision == "ROLLBACK":
         raise SystemExit(1)

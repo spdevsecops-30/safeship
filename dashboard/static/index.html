@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SafeShip release control</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  body { font-family: "IBM Plex Sans", sans-serif; background: #eef2f6; color: #132238; max-width: 760px; margin: 40px auto; padding: 0 16px; }
+  h1 { margin-bottom: 4px; }
+  #bar { display: flex; height: 56px; border-radius: 6px; overflow: hidden; background: #2456e6; margin: 24px 0 12px; }
+  #share { background: #f2a93b; margin-left: auto; width: 0; transition: width .6s; }
+  .row { display: flex; justify-content: space-between; gap: 16px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #dde3ea; }
+  .GOOD, .PROMOTE { color: #14804a; font-weight: 600; }
+  .BAD, .ROLLBACK { color: #c62f3b; font-weight: 600; }
+</style>
+<h1>SafeShip</h1>
+<div id="state">Loading…</div>
+<div id="bar"><div id="share"></div></div>
+<div class="row"><div id="stable"></div><div id="canary"></div></div>
+<h2>Latest release checks</h2>
+<p id="stage"></p>
+<table><thead><tr><th>Traffic</th><th>Requests</th><th>Errors</th><th>p95 (s)</th><th>Verdict</th></tr></thead><tbody id="checks"></tbody></table>
+<h2>Release history</h2>
+<p id="summary"></p>
+<table><thead><tr><th>Time</th><th>Version</th><th>Decision</th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const $ = id => document.getElementById(id);
+function describe(name, d, rates) {
+  const rate = rates[d.version];
+  return `${name}: ${d.version}, ${d.pods} pods, errors ${rate === undefined ? "no traffic" : (rate * 100).toFixed(1) + "%"}`;
+}
+async function refresh() {
+  try {
+    const res = await fetch("/api/status");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    const { stable, canary, releases, error_rate } = data;
+    const total = stable.pods + canary.pods;
+    $("share").style.width = (total ? canary.pods / total * 100 : 0) + "%";
+    $("state").textContent = canary.pods ? "A new version is being tested" : "Stable version is serving all traffic";
+    $("stable").textContent = describe("Stable", stable, error_rate);
+    $("canary").textContent = canary.pods ? describe("Canary", canary, error_rate) : "No canary running";
+    const back = releases.filter(r => r.decision === "ROLLBACK").length;
+    $("summary").textContent = releases.length
+      ? `${releases.length} releases, ${back} rolled back, change failure rate ${Math.round(back / releases.length * 100)}%`
+      : "No releases yet. Run a build in Jenkins.";
+    const live = data.live;
+    $("stage").textContent = live ? `${live.version}: ${live.status} (${live.share}% traffic)` : "No release has run yet.";
+    $("checks").replaceChildren(...(live ? JSON.parse(live.checks) : []).map(c => {
+      const tr = document.createElement("tr");
+      for (const value of [c.share + "%", c.requests, c.errors, c.p95, c.verdict]) tr.insertCell().textContent = value;
+      tr.cells[4].className = c.verdict;
+      return tr;
+    }));
+    $("rows").replaceChildren(...releases.map(r => {
+      const tr = document.createElement("tr");
+      for (const value of [new Date(r.time).toLocaleString(), r.version, r.decision]) tr.insertCell().textContent = value;
+      tr.cells[2].className = r.decision;
+      return tr;
+    }));
+  } catch (e) {
+    $("state").textContent = "Cannot load status. Check that the cluster and dashboard are running.";
+  }
+  setTimeout(refresh, 5000);
+}
+refresh();
+</script>
