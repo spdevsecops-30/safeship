@@ -1,8 +1,12 @@
 pipeline {
     agent any
+    options { disableConcurrentBuilds() }
+    parameters { choice(name: 'FAILURE_RATE', choices: ['0', '0.5'], description: 'Demo: 0 = good release, 0.5 = bad release') }
     triggers { pollSCM('H/2 * * * *') }
-    environment { IMAGE = "safeship-api:${env.BUILD_NUMBER}" }
-
+    environment {
+        IMAGE = "safeship-api:${env.BUILD_NUMBER}"
+        FAILURE = "${params.FAILURE_RATE ?: '0'}"
+    }
     stages {
         stage('Test') {
             steps {
@@ -10,22 +14,42 @@ pipeline {
                     python3 -m venv venv
                     . venv/bin/activate
                     pip install -r app/requirements.txt -r app/requirements-dev.txt
-                    cd app && python -m pytest -q
+                    (cd app && python -m pytest -q)
+                    python -m pytest -q brain
                 '''
             }
         }
         stage('Build') {
             steps { sh 'docker build -t $IMAGE app/' }
         }
-        stage('Smoke test') {
+        stage('Deploy canary') {
             steps {
                 sh '''
-                    docker run -d --name smoke-$BUILD_NUMBER $IMAGE
-                    sleep 5
-                    docker exec smoke-$BUILD_NUMBER python -c "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"
+                    kind load docker-image $IMAGE --name safeship
+                    kubectl set image deployment/safeship-canary api=$IMAGE
+                    kubectl set env deployment/safeship-canary APP_VERSION=build-$BUILD_NUMBER FAILURE_RATE=$FAILURE
+                    kubectl scale deployment/safeship-canary --replicas=1
+                    kubectl rollout status deployment/safeship-canary --timeout=120s
                 '''
             }
-            post { always { sh 'docker rm -f smoke-$BUILD_NUMBER || true' } }
         }
+        stage('Release decision') {
+            steps {
+                sh '''
+                    set +x
+                    while true; do
+                        curl -s -o /dev/null -X POST localhost:30080/pay -H "Content-Type: application/json" -d '{"upi_id":"test@upi","amount":100}'
+                        sleep 0.1
+                    done &
+                    TRAFFIC=$!
+                    trap "kill $TRAFFIC" EXIT
+                    python3 -u brain/release_brain.py
+                '''
+            }
+        }
+    }
+    post {
+        failure { sh 'kubectl scale deployment/safeship-canary --replicas=0 || true' }
+        always { archiveArtifacts artifacts: 'brain/reports/*.md', allowEmptyArchive: true }
     }
 }

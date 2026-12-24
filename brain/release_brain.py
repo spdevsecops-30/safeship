@@ -2,7 +2,6 @@ import json, subprocess, time, urllib.parse, urllib.request
 from datetime import datetime
 from pathlib import Path
 
-PROM = "http://localhost:9090/api/v1/query?"
 MAX_ERROR, MAX_P95, MIN_REQUESTS = 0.05, 0.5, 20
 
 def judge(requests, errors, p95):
@@ -17,8 +16,8 @@ def decide(results):
         return "PROMOTE"
 
 def query(q):
-    with urllib.request.urlopen(PROM + urllib.parse.urlencode({"query": q}), timeout=5) as r:
-        result = json.load(r)["data"]["result"]
+    path = "/api/v1/namespaces/default/services/prometheus:9090/proxy/api/v1/query?"
+    result = json.loads(kubectl("get", "--raw", path + urllib.parse.urlencode({"query": q})))["data"]["result"]
     return float(result[0]["value"][1]) if result else 0.0
 
 def kubectl(*args):
@@ -42,7 +41,7 @@ def main():
             p95 = query('histogram_quantile(0.95, sum by (le) (rate(payment_latency_seconds_bucket{track="canary"}[1m])))')
             verdict = judge(total, errors, p95)
             row = f"| {n} | {total:.0f} | {errors:.0f} | {p95:.3f} | {verdict} |"
-        except OSError as exc:
+        except (OSError, subprocess.CalledProcessError) as exc:
             verdict, row = "WAIT", f"| {n} | - | - | - | Prometheus error: {exc} |"
         results.append(verdict)
         rows.append(row)
@@ -62,6 +61,8 @@ def main():
     report = folder / f"release-{datetime.now():%Y%m%d-%H%M%S}.md"
     report.write_text(f"# Release decision: {decision}\n\n| Check | Requests | Errors | p95 (s) | Verdict |\n|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
     print(f"{decision}. Report: {report}")
+    if decision == "ROLLBACK":
+        raise SystemExit(1)
 
 if __name__ == "__main__":
     main()
