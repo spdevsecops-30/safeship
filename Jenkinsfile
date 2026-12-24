@@ -24,6 +24,15 @@ pipeline {
         stage('Build') {
             steps { sh 'docker build -t $IMAGE app/' }
         }
+        stage('Security scan') {
+            steps {
+                sh '''
+                    docker save $IMAGE -o image.tar
+                    docker run --rm -v "$WORKSPACE/image.tar:/image.tar:ro" -v trivy-cache:/root/.cache aquasec/trivy:0.69.3 image --input /image.tar --severity CRITICAL --ignore-unfixed --exit-code 1 --timeout 10m
+                    rm image.tar
+                '''
+            }
+        }
         stage('Deploy canary') {
             steps {
                 sh '''
