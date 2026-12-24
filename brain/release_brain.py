@@ -56,10 +56,11 @@ def run_stage(replicas, share, version, checks):
             s_p95 = query('histogram_quantile(0.95, sum by (le) (rate(payment_latency_seconds_bucket{track="stable"}[1m])))')
             results.append(judge(total, errors, p95, s_errors / s_total if s_total else 0, s_p95))
         except subprocess.CalledProcessError:
-            total, errors, p95 = 0, 0, 0
+            total, errors, p95, s_total, s_errors, s_p95 = 0, 0, 0, 0, 0, 0
             results.append("WAIT")
         checks.append({"share": share, "requests": round(total), "errors": round(errors),
-                       "p95": round(p95, 3) if p95 == p95 else 0, "verdict": results[-1]})
+                       "p95": round(p95, 3) if p95 == p95 else 0, "verdict": results[-1],
+                       "stable_rate": s_errors / s_total if s_total else 0, "stable_p95": round(s_p95, 3)})
         print(checks[-1], flush=True)
         publish("Testing", version, share, checks)
         if decide(results):
@@ -73,7 +74,17 @@ def promote():
     kubectl("set", "image", "deployment/safeship-stable", f"api={c['image']}")
     kubectl("rollout", "status", "deployment/safeship-stable")
 
+def explain(checks):
+    if checks and checks[-1]["verdict"] == "BAD":
+        c = checks[-1]
+        rate = c["errors"] / c["requests"]
+        if rate > c["stable_rate"] + 0.02:
+            return f"Errors {rate:.0%}, stable {c['stable_rate']:.0%}"
+        return f"p95 {c['p95']} s, stable {c['stable_p95']} s"
+    return "Not enough healthy data"
+
 def main():
+    started = time.time()
     version, checks = canary()[1]["APP_VERSION"], []
     for replicas, share in STAGES.items():
         decision = run_stage(replicas, share, version, checks)
@@ -83,12 +94,16 @@ def main():
         promote()
     kubectl("scale", "deployment/safeship-canary", "--replicas=0")
     publish("Promoted" if decision == "PROMOTE" else "Rolled back", version, share, checks)
-    apply_configmap(f"release-{datetime.now():%Y%m%d-%H%M%S}", "release", {"decision": decision, "version": version})
+    reason = "Healthy at every stage" if decision == "PROMOTE" else explain(checks)
+    commit = subprocess.run(["git", "log", "-1", "--format=%h %s"], cwd=Path(__file__).parent,
+                            capture_output=True, text=True).stdout.strip()
+    seconds = round(time.time() - started)
+    apply_configmap(f"release-{datetime.now():%Y%m%d-%H%M%S}", "release", {"decision": decision, "version": version, "reason": f"{reason} ({seconds} s)", "commit": commit})
 
     folder = Path(__file__).parent / "reports"
     folder.mkdir(exist_ok=True)
     report = folder / f"release-{datetime.now():%Y%m%d-%H%M%S}.md"
-    report.write_text(f"# {version}: {decision}\n\n" + "\n".join(f"- {c}" for c in checks) + "\n")
+    report.write_text(f"# {version}: {decision}\n\n{reason}\nCommit: {commit}\n\n" + "\n".join(f"- {c}" for c in checks) + "\n")
     print(f"{decision}. Report: {report}")
     if decision == "ROLLBACK":
         raise SystemExit(1)
