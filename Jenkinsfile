@@ -2,7 +2,7 @@ pipeline {
     agent any
     options { disableConcurrentBuilds() }
     parameters { choice(name: 'FAILURE_RATE', choices: ['0', '0.5'], description: 'Demo: 0 = good release, 0.5 = bad release')
-        choice(name: 'DELAY_MS', choices: ['0', '800'], description: 'Demo: 800 = slow release') }
+        choice(name: 'DELAY_MS', choices: ['0', '200', '800'], description: 'Demo: 800 = slow release') }
     triggers { pollSCM('H/2 * * * *') }
     environment {
         IMAGE = "safeship-api:${env.BUILD_NUMBER}"

@@ -6,10 +6,11 @@ PROM = "/api/v1/namespaces/default/services/prometheus:9090/proxy/api/v1/query?"
 MAX_ERROR, MAX_P95, MIN_REQUESTS = 0.05, 0.5, 20
 STAGES = {1: 20, 4: 50}  # canary pods: traffic %
 
-def judge(requests, errors, p95):
-    if requests < MIN_REQUESTS:
+def judge(requests, errors, p95, base_rate=0.0, base_p95=0.0):
+    if requests < MIN_REQUESTS or base_rate > MAX_ERROR or base_p95 > MAX_P95:
         return "WAIT"
-    return "BAD" if errors / requests > MAX_ERROR or p95 > MAX_P95 else "GOOD"
+    slow_limit = min(MAX_P95, max(base_p95 * 2, 0.15))
+    return "BAD" if errors / requests > base_rate + 0.02 or p95 > slow_limit else "GOOD"
 
 def decide(results):
     if results[-2:] == ["BAD"] * 2:
@@ -23,7 +24,8 @@ def kubectl(*args, stdin=None):
 def query(q):
     data = json.loads(kubectl("get", "--raw", PROM + urllib.parse.urlencode({"query": q})))
     result = data["data"]["result"]
-    return float(result[0]["value"][1]) if result else 0.0
+    value = float(result[0]["value"][1]) if result else 0.0
+    return value if value == value else 0.0
 
 def canary():
     spec = json.loads(kubectl("get", "deployment", "safeship-canary", "-o", "json"))
@@ -49,7 +51,10 @@ def run_stage(replicas, share, version, checks):
             total = query('sum(increase(payment_requests_total{track="canary"}[1m]))')
             errors = query('sum(increase(payment_requests_total{track="canary",status=~"5.."}[1m]))')
             p95 = query('histogram_quantile(0.95, sum by (le) (rate(payment_latency_seconds_bucket{track="canary"}[1m])))')
-            results.append(judge(total, errors, p95))
+            s_total = query('sum(increase(payment_requests_total{track="stable"}[1m]))')
+            s_errors = query('sum(increase(payment_requests_total{track="stable",status=~"5.."}[1m]))')
+            s_p95 = query('histogram_quantile(0.95, sum by (le) (rate(payment_latency_seconds_bucket{track="stable"}[1m])))')
+            results.append(judge(total, errors, p95, s_errors / s_total if s_total else 0, s_p95))
         except subprocess.CalledProcessError:
             total, errors, p95 = 0, 0, 0
             results.append("WAIT")

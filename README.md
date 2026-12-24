@@ -18,7 +18,7 @@ flowchart LR
 ```
 
 ## Features
-- Progressive canary release with automatic rollback (error rate above 5% or p95 above 0.5 s)
+- Progressive canary release with automatic rollback (canary compared with the stable baseline for errors and latency)
 - Trivy gate for fixable critical vulnerabilities
 - Release history and change failure rate on a custom dashboard
 - Prometheus metrics and Grafana dashboard as code
